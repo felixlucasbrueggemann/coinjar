@@ -1,5 +1,5 @@
 // Coin Jar offline cache. Change VERSION whenever files change.
-const VERSION='coinjar-v12';
+const VERSION='coinjar-v13';
 const FILES=['./','index.html'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(VERSION).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting()))});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==VERSION).map(k=>caches.delete(k)))).then(()=>self.clients.claim()))});

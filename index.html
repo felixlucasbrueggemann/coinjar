@@ -416,7 +416,8 @@ function renderHome(){
     h+=`<div class="card empty"><div class="big">🫙</div><p><b>The jar is empty.</b><br>Tap the green <b>+</b> to add the first thing you bought or sold.</p></div>`;
     document.getElementById('view-home').innerHTML=h;return;
   }
-  if(backupDue())h+=`<div class="card bk"><div><b>💾 Time for a backup</b><div class="bkd">Last backup: ${lastBackupText()}. Save a copy in case the phone gets lost.</div></div><button class="bkb" id="doBackup2">Back up</button></div>`;
+  backupDueShown=backupDue();
+  if(backupDueShown)h+=`<div class="card bk"><div><b>💾 Time for a backup</b><div class="bkd">Last backup: ${lastBackupText()}. Save a copy in case the phone gets lost.</div></div><button class="bkb" id="doBackup2">Back up</button></div>`;
   if(!list.length){
     h+=`<div class="card empty"><div class="big">🌤️</div><p>Nothing added ${periodName()} yet.</p></div>`;
   }else{
@@ -587,14 +588,26 @@ function renderSettings(){
       <button class="setrow" id="doCsv"><div><div class="l">Export for Excel / Numbers</div><div class="d">A spreadsheet file (.csv) with every entry</div></div><span class="go">›</span></button>
     </div>
   </div>
+  <div class="card"><h2>🏠 Home backup</h2>
+    <p class="hint">${homeReady()?(H.err&&(!H.last||H.err)?`⚠️ ${esc(H.err)}<br>`:'')+`Last home backup: <b>${H.last?ago(H.last):'not yet'}</b>. It runs by itself after each change when the phone is on home Wi-Fi.`
+      :'Sends a locked copy to the backup server at home after each change, whenever the phone is on home Wi-Fi.'}</p>
+    <div class="lab">Server address</div><input class="field" id="hUrl" placeholder="https://192.168.1.50:8443" value="${esc(H.url||'')}" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <div class="lab">Backup key</div><input class="field" id="hKey" placeholder="from the server" value="${esc(H.key||'')}" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <div class="lab">Backup password</div><input class="field" id="hPass" type="password" placeholder="choose one and write it down" value="${esc(H.pass||'')}" autocomplete="new-password">
+    <p class="note">🔒 Backups are locked with this password before they leave the phone. Write it down: without it, the backups can't be opened.</p>
+    <div class="err" id="hMsg"></div>
+    <button class="btn" id="hSave">${homeReady()?'Save & test again':'Save & test'}</button>
+    ${homeReady()?'<div class="two"><button class="btn ghost" id="hNow">Back up now</button><button class="btn ghost" id="hRestore">Restore from home</button></div>':''}
+  </div>
   <div class="card"><h2>🫙 About</h2>
-    <p class="hint" style="margin:0">${S.entries.length} entries saved on this device. Nothing is uploaded anywhere.</p>
+    <p class="hint" style="margin:0">${S.entries.length} entries saved on this device. ${homeReady()?'Locked copies go only to your home server.':'Nothing is uploaded anywhere.'}</p>
     <button class="btn danger" id="wipe">Delete all entries…</button>
   </div>`;
 }
 
 /* ---------- add / edit sheet ---------- */
 let draft=null;
+let backupDueShown=false;
 let lastDate=null,lastDateAt=0; // remembered for 30 min so older entries are quick to add
 function openSheet(entry){
   const last=JSON.parse(localStorage.getItem('coinjar.lastWho')||'"a"');
@@ -673,14 +686,16 @@ async function backup(){
   const ok=await shareOrDownload(name,JSON.stringify({app:'coinjar',v:1,exported:new Date().toISOString(),settings:S.settings,entries:S.entries},null,1),'application/json');
   if(ok){S.settings.lastBackup=Date.now();save();render();toast('💾 Backup saved')}
 }
-function markChanged(){S.settings.lastChange=Date.now()}
+function markChanged(){S.settings.lastChange=Date.now();scheduleHome()}
 function backupDue(){
   const s=S.settings;if(!S.entries.length)return false;
-  if((s.lastChange||0)<=(s.lastBackup||0))return false;
-  return !s.lastBackup||Date.now()-s.lastBackup>7*864e5;
+  const last=Math.max(s.lastBackup||0,H.last||0);
+  if((s.lastChange||0)<=last)return false;
+  return !last||Date.now()-last>7*864e5;
 }
+function ago(t){const d=Math.floor((Date.now()-t)/864e5);if(d<=0){const x=new Date(t);return 'today '+pad(x.getHours())+':'+pad(x.getMinutes())}return d===1?'yesterday':d+' days ago'}
 function lastBackupText(){
-  const lb=S.settings.lastBackup;if(!lb)return 'never';
+  const lb=Math.max(S.settings.lastBackup||0,H.last||0);if(!lb)return 'never';
   const d=Math.floor((Date.now()-lb)/864e5);
   return d<=0?'today':d===1?'yesterday':d+' days ago';
 }
@@ -693,29 +708,133 @@ function csv(){
   const text='﻿'+rows.map(r=>r.map((v,i)=>{let s=v==null?'':String(v);if(de&&i===2)s=s.replace('.',',');return q(s)}).join(de?';':',')).join('\r\n');
   shareOrDownload('CoinJar-'+todayStr()+'.csv',text,'text/csv');
 }
+function mergeBackup(data){
+  if(!data||!Array.isArray(data.entries))throw new Error('notbackup');
+  let added=0,updated=0;
+  const byId=new Map(S.entries.map(e=>[e.id,e]));
+  for(const e of data.entries){
+    if(!e||!e.id||!(e.amount>0)||!/^\d{4}-\d{2}-\d{2}$/.test(e.date||'')||(e.type!=='in'&&e.type!=='out'))continue;
+    const cur=byId.get(e.id);
+    e.title=e.title||'';e.note=e.note||'';e.buyer=e.buyer||'';e.who=['a','b','both'].includes(e.who)?e.who:'both';e.amount=Math.round(e.amount);
+    if(!cur){S.entries.push(e);byId.set(e.id,e);added++}
+    else if((e.updated||0)>(cur.updated||0)){Object.assign(cur,e);updated++}
+  }
+  if(!S.settings.a&&data.settings){S.settings.a=data.settings.a||'';S.settings.b=data.settings.b||''}
+  if(data.settings&&!S.settings.setup){S.settings.setup=true;S.settings.currency=data.settings.currency||S.settings.currency;makeNF()}
+  if(added||updated)markChanged();
+  save();render();
+  document.querySelector('.welcome')&&document.querySelector('.welcome').remove();
+  toast(`Restored: ${added} added${updated?`, ${updated} updated`:''}`);
+}
 function restore(file){
   const r=new FileReader();
-  r.onload=()=>{
-    try{
-      const data=JSON.parse(r.result);
-      if(!data||!Array.isArray(data.entries))throw 0;
-      let added=0,updated=0;
-      const byId=new Map(S.entries.map(e=>[e.id,e]));
-      for(const e of data.entries){
-        if(!e||!e.id||!(e.amount>0)||!/^\d{4}-\d{2}-\d{2}$/.test(e.date||'')||(e.type!=='in'&&e.type!=='out'))continue;
-        const cur=byId.get(e.id);
-        e.title=e.title||'';e.note=e.note||'';e.buyer=e.buyer||'';e.who=['a','b','both'].includes(e.who)?e.who:'both';e.amount=Math.round(e.amount);
-        if(!cur){S.entries.push(e);byId.set(e.id,e);added++}
-        else if((e.updated||0)>(cur.updated||0)){Object.assign(cur,e);updated++}
-      }
-      if(!S.settings.a&&data.settings){S.settings.a=data.settings.a||'';S.settings.b=data.settings.b||''}
-      if(data.settings&&!S.settings.setup){S.settings.setup=true;S.settings.currency=data.settings.currency||S.settings.currency;makeNF()}
-      save();render();
-      document.querySelector('.welcome')&&document.querySelector('.welcome').remove();
-      toast(`Restored: ${added} added${updated?`, ${updated} updated`:''}`);
-    }catch(x){toast('That file is not a Coin Jar backup.')}
+  r.onload=async()=>{
+    let data;
+    try{data=JSON.parse(r.result)}catch(x){toast('That file is not a Coin Jar backup.');return}
+    if(data&&data.app==='coinjar-enc'){
+      const pass=H.pass||prompt('This backup is locked. Type the backup password:');
+      if(!pass)return;
+      try{data=await decryptBackup(data,pass)}catch(x){toast('Wrong backup password.');return}
+    }
+    try{mergeBackup(data)}catch(x){toast('That file is not a Coin Jar backup.')}
   };
   r.readAsText(file);
+}
+
+/* ---------- home backup (encrypted, to the home server) ---------- */
+const HKEY='coinjar.home';
+let H=(()=>{try{return JSON.parse(localStorage.getItem(HKEY))||{}}catch(e){return{}}})();
+function saveH(){try{localStorage.setItem(HKEY,JSON.stringify(H))}catch(e){}}
+const homeReady=()=>!!(H.url&&H.key&&H.pass);
+function b64(buf){const u=new Uint8Array(buf);let t='';for(let i=0;i<u.length;i+=0x8000)t+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));return btoa(t)}
+const unb64=x=>Uint8Array.from(atob(x),c=>c.charCodeAt(0));
+async function deriveKey(pass,salt,iter){
+  const base=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:iter,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+async function encryptBackup(obj,pass){
+  const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12)),iter=250000;
+  const k=await deriveKey(pass,salt,iter);
+  const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},k,new TextEncoder().encode(JSON.stringify(obj)));
+  return{app:'coinjar-enc',v:1,kdf:'PBKDF2-SHA256',iter,salt:b64(salt),iv:b64(iv),data:b64(ct),created:new Date().toISOString()};
+}
+async function decryptBackup(doc,pass){
+  const k=await deriveKey(pass,unb64(doc.salt),doc.iter||250000);
+  const pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(doc.iv)},k,unb64(doc.data));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+const backupData=()=>({app:'coinjar',v:1,exported:new Date().toISOString(),settings:{a:S.settings.a,b:S.settings.b,currency:S.settings.currency,setup:true},entries:S.entries});
+async function homeFetch(path,opts={}){
+  const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),9000);
+  try{
+    const r=await fetch(H.url.replace(/\/+$/,'')+path,Object.assign({},opts,{signal:ctl.signal,cache:'no-store',
+      headers:Object.assign({'Authorization':'Bearer '+H.key},opts.headers||{})}));
+    if(r.status===401)throw new Error('key');
+    return r;
+  }catch(e){if(e.message==='key')throw e;throw new Error('reach')}
+  finally{clearTimeout(tm)}
+}
+const homeErrText=e=>e&&e.message==='key'?'The backup key is wrong.':
+  'Could not reach the home server. Is the phone on home Wi-Fi, and is the certificate installed?';
+let homeBusy=false,homeTimer=null;
+async function homeBackup(silent){
+  if(!homeReady()||homeBusy||!S.entries.length)return false;
+  homeBusy=true;
+  try{
+    const doc=await encryptBackup(backupData(),H.pass);
+    const r=await homeFetch('/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(doc)});
+    if(!r.ok)throw new Error('reach');
+    H.last=Date.now();H.err='';saveH();
+    if(!silent)toast('🏠 Backed up at home');
+    if(view==='settings'||backupDueShown)render();
+    return true;
+  }catch(e){
+    H.err=homeErrText(e);saveH();
+    if(!silent)toast(e.message==='key'?'Wrong backup key':'Home server not reachable');
+    if(view==='settings')render();
+    return false;
+  }finally{homeBusy=false}
+}
+function scheduleHome(){if(!homeReady())return;clearTimeout(homeTimer);homeTimer=setTimeout(()=>homeBackup(true),3000)}
+function homeCatchUp(){if(homeReady()&&(S.settings.lastChange||0)>(H.last||0))homeBackup(true)}
+async function homeRestore(){
+  try{
+    const r=await homeFetch('/backup/latest');
+    if(r.status===404){toast('No home backups yet');return}
+    if(!r.ok)throw new Error('reach');
+    const doc=await r.json();
+    let data;try{data=await decryptBackup(doc,H.pass)}catch(x){toast('Wrong backup password for these backups');return}
+    mergeBackup(data);
+  }catch(e){toast(e.message==='key'?'Wrong backup key':'Home server not reachable')}
+}
+async function homeSaveTest(){
+  let url=document.getElementById('hUrl').value.trim();
+  const key=document.getElementById('hKey').value.trim(),pass=document.getElementById('hPass').value;
+  const msg=document.getElementById('hMsg');
+  if(!url&&!key&&!pass){H={};saveH();render();toast('Home backup is off');return}
+  if(/^http:\/\//i.test(url)){msg.textContent='The address must start with https:// (port 8443).';return}
+  if(url&&!/^https:\/\//i.test(url))url='https://'+url;
+  if(!url||!key||!pass){msg.textContent='Please fill in all three.';return}
+  if(pass.length<6){msg.textContent='Please use a backup password with at least 6 characters.';return}
+  H=Object.assign({},H,{url,key,pass});saveH();
+  msg.textContent='Testing…';
+  try{
+    const r=await homeFetch('/check');if(!r.ok)throw new Error('reach');
+    const info=await r.json();
+    if(info.count>0){
+      // check the password against the backups already at home, and bring in anything missing
+      const lr=await homeFetch('/backup/latest');if(!lr.ok)throw new Error('reach');
+      let data;try{data=await decryptBackup(await lr.json(),pass)}
+      catch(x){delete H.pass;saveH();msg.textContent='This password doesn\'t match the backups already at home. Use the same backup password as before.';return}
+      H.err='';saveH();msg.textContent='';
+      mergeBackup(data);
+      if(S.entries.length)await homeBackup(true);
+      toast('✅ Connected. Home backup is on.');render();
+    }else{
+      H.err='';saveH();msg.textContent='';
+      if(S.entries.length){toast('✅ Connected. Backing up…');await homeBackup(false)}else{toast('✅ Connected. Home backup is on.');render()}
+    }
+  }catch(e){H.err=homeErrText(e);saveH();render()}
 }
 
 /* ---------- misc ---------- */
@@ -775,7 +894,11 @@ document.addEventListener('click',ev=>{
     S.settings.b=document.getElementById('nB').value.trim()||S.settings.b;
     S.settings.currency=document.getElementById('cur').value;makeNF();save();render();toast('Saved');return;
   }
-  if(t.closest('#doBackup')||t.closest('#doBackup2')){backup();return}
+  if(t.closest('#doBackup2')){homeReady()?homeBackup(false).then(ok=>{if(!ok)backup()}):backup();return}
+  if(t.closest('#doBackup')){backup();return}
+  if(t.closest('#hSave')){homeSaveTest();return}
+  if(t.closest('#hNow')){homeBackup(false);return}
+  if(t.closest('#hRestore')){homeRestore();return}
   if(t.closest('#doRestore')){document.getElementById('restoreFile').click();return}
   if(t.closest('#doCsv')){if(!S.entries.length){toast('Nothing to export yet');return}csv();return}
   if(t.closest('#wipe')){
@@ -796,6 +919,9 @@ document.getElementById('restoreFile').addEventListener('change',ev=>{const f=ev
 
 render();
 if(!S.settings.setup)welcome();
+setTimeout(homeCatchUp,1500);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')homeCatchUp()});
+window.addEventListener('online',homeCatchUp);
 if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script>
 </body>
